@@ -63,15 +63,20 @@ class HttpxTransport:
                 total = source.headers.get("content-length")
                 total_size = int(total) if total and total.isdigit() else None
 
+                source_chunks = iter(source.iter_bytes(chunk_size=1024 * 1024))
                 remaining = start_offset
+                buffer = bytearray()
                 while remaining:
-                    part = next(source.iter_bytes(chunk_size=min(1024 * 1024, remaining)), b"")
+                    part = next(source_chunks, b"")
                     if not part:
                         raise ProviderAPIError("media source ended before the saved upload offset")
-                    remaining -= len(part)
+                    if len(part) <= remaining:
+                        remaining -= len(part)
+                    else:
+                        buffer.extend(part[remaining:])
+                        remaining = 0
 
-                buffer = bytearray()
-                for part in source.iter_bytes(chunk_size=1024 * 1024):
+                for part in source_chunks:
                     buffer.extend(part)
                     while len(buffer) >= chunk_size:
                         chunk = bytes(buffer[:chunk_size])
