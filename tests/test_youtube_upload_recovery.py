@@ -117,3 +117,54 @@ def test_youtube_upload_session_requires_a_32_byte_key():
     _job(repo)
     with pytest.raises(ValueError, match="32 bytes"):
         YouTubeVideoPublisher(ResumeTransport(), repo, b"short")
+
+
+def test_youtube_upload_session_survives_postgres_worker_recreation():
+    import os
+    from uuid import uuid4
+
+    from app.postgres import PostgresJobRepository
+
+    dsn = os.getenv("DATABASE_URL", "")
+    if not dsn:
+        pytest.skip("DATABASE_URL is not configured")
+
+    job_id = f"pub_pg_{uuid4().hex}"
+    idempotency_key = f"idem_pg_{uuid4().hex}"
+    repository = PostgresJobRepository(dsn)
+    repository.create(StoredJob(
+        job_id=job_id,
+        job_type="publish",
+        idempotency_key=idempotency_key,
+        state="running",
+        attempts=1,
+        max_attempts=3,
+    ))
+    key = token_bytes(32)
+    request = PublishRequest(
+        "project-pg", "channel-pg", "youtube", "Video",
+        media_url="https://cdn.example/video.mp4", job_id=job_id,
+    )
+
+    with pytest.raises(RuntimeError, match="simulated worker restart"):
+        YouTubeVideoPublisher(InitTransport(), repository, key).publish(request, "access-token")
+
+    # New repository instance models a fresh worker process after restart.
+    restarted_repository = PostgresJobRepository(dsn)
+    restored = restarted_repository.get(job_id)
+    session = restored.metadata["youtube_upload"]
+    assert session["offset"] == 5
+    assert session["state"] == "active"
+    assert "https://upload.example/session-1" not in session["upload_url"]
+    assert "media_url" not in session
+
+    result = YouTubeVideoPublisher(ResumeTransport(), restarted_repository, key).publish(
+        request, "access-token"
+    )
+    assert result.state is PublicationState.PUBLISHED
+    assert result.provider_post_id == "yt-recovered"
+    assert restarted_repository.get(job_id).metadata["youtube_upload"]["state"] == "completed"
+
+    with restarted_repository._connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM jobs WHERE job_id = %s", (job_id,))
