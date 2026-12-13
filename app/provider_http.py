@@ -76,7 +76,7 @@ class HttpxTransport:
                     while len(buffer) >= chunk_size:
                         chunk = bytes(buffer[:chunk_size])
                         del buffer[:chunk_size]
-                        offset, final_response = self._put_upload_chunk(
+                        offset, final_response = self._upload_chunk_with_resume(
                             client, upload_url, chunk, offset, total_size,
                             content_type, headers, max_retries,
                         )
@@ -84,7 +84,7 @@ class HttpxTransport:
                             on_progress(offset)
 
                 if buffer or (offset == start_offset and start_offset == 0):
-                    offset, final_response = self._put_upload_chunk(
+                    offset, final_response = self._upload_chunk_with_resume(
                         client, upload_url, bytes(buffer), offset, total_size,
                         content_type, headers, max_retries,
                     )
@@ -94,6 +94,29 @@ class HttpxTransport:
         if final_response is None:
             raise ProviderAPIError("resumable upload produced no final response")
         return final_response
+
+    @classmethod
+    def _upload_chunk_with_resume(cls, client, upload_url, chunk, offset, total_size, content_type, headers, max_retries):
+        """Retry only the unacknowledged suffix when a provider returns HTTP 308."""
+        current_offset = offset
+        remaining = chunk
+        for _ in range(max_retries):
+            next_offset, response = cls._put_upload_chunk(
+                client, upload_url, remaining, current_offset, total_size,
+                content_type, headers, max_retries,
+            )
+            if response is not None:
+                return next_offset, response
+            acknowledged = next_offset - current_offset
+            if acknowledged < 0 or acknowledged > len(remaining):
+                raise ProviderAPIError("YouTube returned an invalid resumable upload range")
+            if acknowledged == 0:
+                continue
+            remaining = remaining[acknowledged:]
+            current_offset = next_offset
+            if not remaining:
+                return current_offset, None
+        raise ProviderAPIError("resumable upload made no progress after partial acknowledgements")
 
     @staticmethod
     def _put_upload_chunk(client, upload_url, chunk, offset, total_size, content_type, headers, max_retries):
@@ -113,12 +136,15 @@ class HttpxTransport:
                 return end + 1, response
             if response.status_code == 308:
                 range_header = response.headers.get("Range", "")
-                if range_header.startswith("bytes=0-"):
-                    try:
-                        return int(range_header.split("-", 1)[1]) + 1, None
-                    except ValueError:
-                        pass
-                return end + 1, None
+                if not range_header.startswith("bytes=0-"):
+                    return offset, None
+                try:
+                    acknowledged_offset = int(range_header.split("-", 1)[1]) + 1
+                except ValueError as exc:
+                    raise ProviderAPIError("YouTube returned a malformed resumable upload range") from exc
+                if acknowledged_offset < offset or acknowledged_offset > end + 1:
+                    raise ProviderAPIError("YouTube returned an out-of-range resumable upload acknowledgement")
+                return acknowledged_offset, None
             if response.status_code in (408, 429, 500, 502, 503, 504) and attempt + 1 < max_retries:
                 continue
             raise ProviderAPIError(f"resumable upload failed with HTTP {response.status_code}")
