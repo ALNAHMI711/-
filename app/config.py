@@ -24,9 +24,12 @@ class Settings:
         if not raw:
             return None
         try:
-            material = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
-        except Exception:
-            material = raw.encode()
+            material = bytes.fromhex(raw)
+        except ValueError:
+            try:
+                material = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+            except Exception as exc:
+                raise ValueError("CREDENTIAL_VAULT_MASTER_KEY must be 64 hex characters or base64") from exc
         if len(material) < 32:
             raise ValueError("CREDENTIAL_VAULT_MASTER_KEY must provide at least 32 bytes")
         return HKDF(
