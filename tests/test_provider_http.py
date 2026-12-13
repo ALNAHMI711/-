@@ -118,3 +118,49 @@ def test_resumable_upload_chunk_retries_transient_failure():
     assert client.calls == 2
     assert offset == 3
     assert response.status_code == 201
+
+
+
+def test_resumable_upload_resends_unacknowledged_suffix_after_partial_308():
+    from app.provider_http import HttpxTransport
+
+    class PartialAckClient:
+        def __init__(self):
+            self.calls = []
+            self.responses = [
+                Response(308, {}, headers={"Range": "bytes=0-1"}),
+                Response(201, {"id": "yt-partial"}),
+            ]
+
+        def put(self, url, *, headers, content):
+            self.calls.append((headers["Content-Range"], content))
+            return self.responses.pop(0)
+
+    client = PartialAckClient()
+    offset, response = HttpxTransport._upload_chunk_with_resume(
+        client, "https://upload.example/session", b"abc", 0, 3,
+        "video/mp4", {"Authorization": "Bearer token"}, 3,
+    )
+
+    assert offset == 3
+    assert response.status_code == 201
+    assert client.calls == [
+        ("bytes 0-2/3", b"abc"),
+        ("bytes 2-2/3", b"c"),
+    ]
+
+
+def test_resumable_upload_does_not_assume_unreported_bytes_were_accepted():
+    from app.provider_http import HttpxTransport
+
+    class NoRangeClient:
+        def put(self, url, *, headers, content):
+            return Response(308, {})
+
+    offset, response = HttpxTransport._put_upload_chunk(
+        NoRangeClient(), "https://upload.example/session", b"abc", 0, 3,
+        "video/mp4", {"Authorization": "Bearer token"}, 3,
+    )
+
+    assert offset == 0
+    assert response is None
